@@ -1,39 +1,48 @@
-name: Windows build
+name: Windows build & release
 
 on:
   push:
     branches: [master]
+    tags: ['v*']            # 推送 v1.29.2.1 这类 tag 时自动发布 Release
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      release:
+        description: '是否发布 GitHub Release'
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
-    name: Windows ${{ matrix.host_arch }} host
+    name: Build ${{ matrix.pkg_arch }}
     runs-on: ${{ matrix.runner }}
-
     strategy:
       fail-fast: false
       matrix:
         include:
-          - host_arch: x86_64
+          - pkg_arch: win64
             runner: windows-2022
             msystem: MINGW64
             toolchain: mingw-w64-x86_64-toolchain
-          - host_arch: arm64
-            runner: windows-11-arm
-            msystem: MINGW64
-            toolchain: mingw-w64-x86_64-toolchain
+          # 如需同时发布 32 位包，取消下面注释（与官方 win32 包对应）
+          # - pkg_arch: win32
+          #   runner: windows-2022
+          #   msystem: MINGW32
+          #   toolchain: mingw-w64-i686-toolchain
 
     defaults:
       run:
         shell: msys2 {0}
 
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+
     steps:
-      - name: Check out code
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up MSYS2
@@ -41,6 +50,7 @@ jobs:
         with:
           msystem: ${{ matrix.msystem }}
           update: true
+          path-type: inherit        # 让打包时能用到 runner 自带的 Strawberry Perl (pl2bat.bat)
           install: >-
             base-devel
             dos2unix
@@ -57,18 +67,112 @@ jobs:
       - name: Create source bundle
         run: bash util/mirror-tarballs
 
+      - name: Get version
+        id: ver
+        run: echo "version=$(./util/ver)" >> "$GITHUB_OUTPUT"
+
       - name: Build OpenResty
         run: |
           uname -a
-          cd "openresty-$(./util/ver)"
+          cd "openresty-${{ steps.ver.outputs.version }}"
           bash ./util/build-win32.sh
           ./nginx.exe -V 2>&1
-      - name: Upload build artifact
+
+      - name: Package (official layout)
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          NAME="openresty-${VER}-${{ matrix.pkg_arch }}"
+          SRC="$PWD/openresty-${VER}"
+          OUT="$PWD/dist"
+          mkdir -p "$OUT"
+          cd "$SRC"
+
+          # 1) 优先使用官方打包脚本
+          if [ -f util/package-win32.sh ] && bash ./util/package-win32.sh; then
+            PKG_DIR=$(find . -maxdepth 1 -type d -name "openresty-${VER}-win*" | head -n1 || true)
+          fi
+
+          # 2) 兜底：按官方 zip 目录结构手动组装
+          if [ -z "${PKG_DIR:-}" ]; then
+            PKG_DIR="./${NAME}"
+            rm -rf "$PKG_DIR"; mkdir -p "$PKG_DIR/logs"
+            for d in conf html include lua lualib pod; do
+              [ -d "$d" ] && cp -r "$d" "$PKG_DIR/"
+            done
+            cp nginx.exe luajit.exe lua51.dll "$PKG_DIR/"
+            cp COPYRIGHT "$PKG_DIR/" 2>/dev/null || true
+            if [ -f doc/README-windows.md ]; then
+              cp doc/README-windows.md "$PKG_DIR/README.txt"
+            fi
+            for t in resty restydoc restydoc-index; do
+              f=$(find . -path "./${NAME}" -prune -o -type f -name "$t" -print | head -n1 || true)
+              [ -n "$f" ] || continue
+              cp "$f" "$PKG_DIR/$t"
+              if command -v pl2bat.bat >/dev/null 2>&1; then
+                (cd "$PKG_DIR" && cmd //c pl2bat.bat "$t")
+              else
+                printf '@echo off\r\nperl "%%~dp0%s" %%*\r\n' "$t" > "$PKG_DIR/$t.bat"
+              fi
+            done
+          fi
+
+          # 统一目录名为 openresty-<ver>-win64 并打包
+          [ "$(basename "$PKG_DIR")" = "$NAME" ] || mv "$PKG_DIR" "$NAME"
+          touch "$NAME/logs/.keep" 2>/dev/null || true
+          zip -r -9 "$OUT/${NAME}.zip" "$NAME"
+          cd "$OUT"
+          sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
+          unzip -l "${NAME}.zip" | head -n 40
+
+      - name: Smoke test packaged nginx
+        run: |
+          cd dist
+          unzip -q openresty-*-${{ matrix.pkg_arch }}.zip
+          ./openresty-*-${{ matrix.pkg_arch }}/nginx.exe -V 2>&1
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: openresty-windows-${{ matrix.host_arch }}
+          name: openresty-${{ steps.ver.outputs.version }}-${{ matrix.pkg_arch }}
           path: |
-            openresty-*/nginx.exe
-            openresty-*/lua51.dll
+            dist/*.zip
+            dist/*.sha256
           if-no-files-found: error
-          retention-days: 90
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -l
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', needs.build.outputs.version) }}
+          name: OpenResty ${{ needs.build.outputs.version }} for Windows
+          body: |
+            OpenResty ${{ needs.build.outputs.version }} Windows 二进制包（MSYS2 / MinGW 构建，保留调试符号）。
+
+            包内容：`nginx.exe`、`luajit.exe`、`lua51.dll`、`resty(.bat)`、`restydoc(.bat)`、`restydoc-index(.bat)`，
+            以及 `conf/ html/ include/ logs/ lua/ lualib/ pod/` 目录、`COPYRIGHT`、`README.txt`。
+
+            校验：见 `SHA256SUMS.txt`。
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          draft: false
+          prerelease: false
