@@ -90,7 +90,7 @@ jobs:
 
           # 1) 优先使用官方打包脚本
           if [ -f util/package-win32.sh ] && bash ./util/package-win32.sh; then
-            PKG_DIR=$(find . -maxdepth 1 -type d -name "openresty-${VER}-win*" | head -n1 || true)
+            PKG_DIR=$(find . -maxdepth 1 -type d -name "openresty-${VER}-win*" -print -quit)
           fi
 
           # 2) 兜底：按官方 zip 目录结构手动组装
@@ -106,7 +106,7 @@ jobs:
               cp doc/README-windows.md "$PKG_DIR/README.txt"
             fi
             for t in resty restydoc restydoc-index; do
-              f=$(find . -path "./${NAME}" -prune -o -type f -name "$t" -print | head -n1 || true)
+              f=$(find . -path "./${NAME}" -prune -o -type f -name "$t" -print -quit)
               [ -n "$f" ] || continue
               cp "$f" "$PKG_DIR/$t"
               if command -v pl2bat.bat >/dev/null 2>&1; then
@@ -123,7 +123,9 @@ jobs:
           zip -r -9 "$OUT/${NAME}.zip" "$NAME"
           cd "$OUT"
           sha256sum "${NAME}.zip" > "${NAME}.zip.sha256"
-          unzip -l "${NAME}.zip" | head -n 40
+          unzip -l "${NAME}.zip" > listing.txt
+          sed -n '1,40p' listing.txt
+          rm -f listing.txt
 
       - name: Smoke test packaged nginx
         run: |
